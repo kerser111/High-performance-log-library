@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <fstream>
 
 #include "compress/compress.h"
 #include "context/context.h"
@@ -80,6 +81,10 @@ private:
     std::unique_ptr<MMapBuffer> master_cache_;
     std::unique_ptr<MMapBuffer> slave_cache_;
     std::filesystem::path log_file_path_;
+    
+    std::ofstream log_stream_;
+    std::filesystem::path opened_log_path_;
+
     std::string client_pub_key_;
     std::string compressed_buf_;
     std::string encryped_buf_;

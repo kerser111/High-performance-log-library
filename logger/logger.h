@@ -8,7 +8,7 @@
 
 #define LOGGER_CALL(handle, level, ...)                                                                                     \
     if (handle) {                                                                                                           \
-        handle->Log(logger::SourceLocation{__FILE__, __LINE__, static_cast<const char*>(__FUNCTION__)}, level, __VA_ARGS__);\
+        (handle)->Log(logger::SourceLocation{__FILE__, __LINE__, static_cast<const char*>(__FUNCTION__)}, level, __VA_ARGS__);\
     }
 
 #if LOGGER_ACTIVE_LEVEL <= LOGGER_LEVEL_TRACE

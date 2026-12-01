@@ -10,11 +10,11 @@ namespace logger {
     
 bool MMapBuffer::TryMap_(std::size_t capacity) {
     int fd = open(file_path_.string().c_str(), O_RDWR | O_CREAT, 0700);
-    LOGD_EFER {
+    LOG_DEFER {
         if (fd != -1) {
             close(fd);
         }
-    }
+    };
 
     if (fd == -1) {
         return false;

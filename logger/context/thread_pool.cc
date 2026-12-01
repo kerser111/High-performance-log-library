@@ -38,7 +38,11 @@ void ThreadPool::AddThread() {
 
 void ThreadPool::Stop() {
     if (this->is_available_.load()) {
-        this->is_shutdown_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(task_mutex_);
+            this->is_shutdown_.store(true);
+        }
+        
         this->task_cv_.notify_all();
         this->is_available_.store(false);
     }
