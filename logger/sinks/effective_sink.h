@@ -5,6 +5,10 @@
 #include <filesystem>
 #include <mutex>
 #include <fstream>
+#include <condition_variable>
+#include <cstddef>
+#include <exception>
+#include <future>
 
 #include "compress/compress.h"
 #include "context/context.h"
@@ -12,6 +16,7 @@
 #include "mmap/mmap_buf.h"
 #include "sinks/sink.h"
 #include "space.h"
+#include "context/log_queue.h"
 
 namespace logger {
 
@@ -46,9 +51,9 @@ public:
         megabytes total_size{100};
     };
 
-    explicit EffectiveSink(Conf conf);
+    explicit EffectiveSink(Conf conf, std::size_t queue_capacity = 1024);
 
-    ~EffectiveSink() override = default;
+    ~EffectiveSink() override;
 
     void Log(const LogMsg& msg) override;
 
@@ -71,11 +76,18 @@ private:
 
     void ElimateFiles_();
 
+    void ProcessQueuedLogs_();
+
+    void ProcessLog_(const std::string& buf);
+
+    void FlushCaches_();
+
 private:
     Conf conf_;
     std::mutex mutex_;
     std::unique_ptr<Formatter> formatter_;
     ctx::TaskRunnerTag task_runner_;
+    ctx::RepeatedTaskId cleanup_task_id_;
     std::unique_ptr<crypt::Crypt> crypt_;
     std::unique_ptr<compress::Compression> compress_;
     std::unique_ptr<MMapBuffer> master_cache_;
@@ -89,6 +101,18 @@ private:
     std::string compressed_buf_;
     std::string encryped_buf_;
     std::atomic<bool> is_slave_free_{true};
+
+    ctx::LogQueue log_queue_;
+    // Flush holds this lock until the file runner finishes the current batch.
+    std::mutex submission_mutex_;
+    std::size_t submitted_{0};
+    std::mutex completion_mutex_;
+    std::condition_variable completion_cv_;
+    std::size_t completed_{0};
+    std::exception_ptr worker_error_;
+
+    ctx::ThreadPool worker_pool_{1};
+    std::shared_ptr<std::future<void>> worker_result_;
 };
 
 }

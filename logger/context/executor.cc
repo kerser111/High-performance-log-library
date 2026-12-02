@@ -17,9 +17,15 @@ TaskRunnerTag Executor::AddTaskRunner(const TaskRunnerTag& tag) {
     return executor_context_->AddTaskRunner(tag);
 }
 
+void Executor::RemoveTaskRunner(const TaskRunnerTag& tag) {
+    executor_context_->RemoveTaskRunner(tag);
+}
+
 void Executor::PostTask(const TaskRunnerTag& runner_tag, Task task) {
-    ExecutorContext::TaskRunner* task_runner = executor_context_->GetTaskRunner(runner_tag);
-    task_runner->SubmitTask(std::move(task));
+    auto task_runner = executor_context_->GetTaskRunner(runner_tag);
+    if (task_runner) {
+        task_runner->SubmitTask(std::move(task));
+    }
 }
 
 TaskRunnerTag Executor::ExecutorContext::AddTaskRunner(const TaskRunnerTag& tag) {
@@ -29,7 +35,7 @@ TaskRunnerTag Executor::ExecutorContext::AddTaskRunner(const TaskRunnerTag& tag)
         latest_tag = GetNextRunnerTag();
     }
 
-    TaskRunnerPtr runner = std::make_unique<ThreadPool>(1);
+    TaskRunnerPtr runner = std::make_shared<ThreadPool>(1);
     runner->Start();
     task_runner_dict_.emplace(latest_tag, std::move(runner));
     return latest_tag;
@@ -41,13 +47,24 @@ TaskRunnerTag Executor::ExecutorContext::GetNextRunnerTag() {
     return index;
 }
 
-Executor::ExecutorContext::TaskRunner* Executor::ExecutorContext::GetTaskRunner(const TaskRunnerTag& tag) {
+Executor::ExecutorContext::TaskRunnerPtr Executor::ExecutorContext::GetTaskRunner(const TaskRunnerTag& tag) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (task_runner_dict_.find(tag) == task_runner_dict_.end()) {
-        return nullptr;
-    }
+    auto runner = task_runner_dict_.find(tag);
+    return runner == task_runner_dict_.end() ? nullptr : runner->second;
+}
 
-    return task_runner_dict_[tag].get();
+void Executor::ExecutorContext::RemoveTaskRunner(const TaskRunnerTag& tag) {
+    TaskRunnerPtr runner;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = task_runner_dict_.find(tag);
+        if (it == task_runner_dict_.end()) {
+            return;
+        }
+        runner = std::move(it->second);
+        task_runner_dict_.erase(it);
+    }
+    runner->Stop();
 }
 
 Executor::ExecutorTimer::ExecutorTimer() {
@@ -61,6 +78,7 @@ Executor::ExecutorTimer::~ExecutorTimer() {
 }
 
 bool Executor::ExecutorTimer::Start() {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (running_) {
         return true;
     }
@@ -118,12 +136,16 @@ void Executor::ExecutorTimer::PostDelayedTask(Task task, const std::chrono::micr
 
 RepeatedTaskId Executor::ExecutorTimer::PostRepeatedTask(Task task, const std::chrono::microseconds& delta, std::uint64_t repeat_num) {
     RepeatedTaskId id = GetNextRepeatedTaskId();
-    repeated_id_state_set_.insert(id);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        repeated_id_state_set_.insert(id);
+    }
     PostRepeatedTask_(std::move(task), delta, id, repeat_num);
     return id;
 }
 
 void Executor::ExecutorTimer::CancelRepeatedTask(RepeatedTaskId task_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
     repeated_id_state_set_.erase(task_id);
 }
 
@@ -132,6 +154,7 @@ void Executor::ExecutorTimer::PostTask_(Task task, std::chrono::microseconds del
 }
 
 void Executor::ExecutorTimer::PostRepeatedTask_(Task task, const std::chrono::microseconds& delta, RepeatedTaskId repeated_task_id, std::uint64_t repeat_num) {
+    std::unique_lock<std::mutex> lock(mutex_);
     if (repeated_id_state_set_.find(repeated_task_id) == repeated_id_state_set_.end() || repeat_num == 0) {
         return;
     }
@@ -143,12 +166,9 @@ void Executor::ExecutorTimer::PostRepeatedTask_(Task task, const std::chrono::mi
     s.repeated_id = repeated_task_id;
     s.task = std::move(func);
 
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        queue_.push(s);
-        lock.unlock();
-        cond_.notify_all();
-    }
+    queue_.push(std::move(s));
+    lock.unlock();
+    cond_.notify_all();
 }
 
 }

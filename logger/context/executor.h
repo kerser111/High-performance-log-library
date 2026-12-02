@@ -84,11 +84,13 @@ private:
 
     private:
         using TaskRunner = ThreadPool;
-        using TaskRunnerPtr = std::unique_ptr<TaskRunner>;
+        using TaskRunnerPtr = std::shared_ptr<TaskRunner>;
         friend class Executor;
 
     private:
-        TaskRunner* GetTaskRunner(const TaskRunnerTag& tag);
+        TaskRunnerPtr GetTaskRunner(const TaskRunnerTag& tag);
+
+        void RemoveTaskRunner(const TaskRunnerTag& tag);
 
         TaskRunnerTag GetNextRunnerTag();
 
@@ -105,6 +107,8 @@ public:
     Executor& operator=(const Executor& other) = delete;
 
     TaskRunnerTag AddTaskRunner(const TaskRunnerTag& tag);
+
+    void RemoveTaskRunner(const TaskRunnerTag& tag);
 
     void PostTask(const TaskRunnerTag& runner_tag, Task task);
 
@@ -130,9 +134,11 @@ public:
 
     template <typename F, typename... Args>
     auto PostTaskAndGetResult(const TaskRunnerTag& runner_tag, F&& f, Args&&... args) -> std::shared_ptr<std::future<std::result_of_t<F(Args...)>>> {
-        ExecutorContext::TaskRunner* task_runner = executor_context_->GetTaskRunner(runner_tag);
-        auto res = task_runner->SubmitTaskWithResult(std::forward<F>(f), std::forward<Args>(args)...);
-        return res;
+        auto task_runner = executor_context_->GetTaskRunner(runner_tag);
+        if (!task_runner) {
+            return nullptr;
+        }
+        return task_runner->SubmitTaskWithResult(std::forward<F>(f), std::forward<Args>(args)...);
     }
 
 private:

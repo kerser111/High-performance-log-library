@@ -24,7 +24,7 @@ set(FORMATTER_SRCS formatter/default_formatter.cc formatter/effective_formatter.
 set(SINK_SRCS sinks/console_sink.cc sinks/effective_sink.cc)
 set(COMPRESS_SRCS compress/zlib_compress.cc compress/zstd_compress.cc)
 set(CRYPT_SRCS crypt/aes_crypt.cc crypt/crypt.cc)
-set(CONTEXT_SRCS context/context.cc context/executor.cc context/thread_pool.cc)
+set(CONTEXT_SRCS context/context.cc context/executor.cc context/thread_pool.cc context/log_queue.cc)
 
 set(SRCS
     log_factory.cc

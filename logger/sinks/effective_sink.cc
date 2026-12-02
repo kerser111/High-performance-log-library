@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <algorithm>
+#include <stdexcept>
 
 #include "compress/zlib_compress.h"
 #include "compress/zstd_compress.h"
@@ -15,14 +16,14 @@
 
 namespace logger {
 
-EffectiveSink::EffectiveSink(Conf conf) : conf_(std::move(conf)) {
+EffectiveSink::EffectiveSink(Conf conf, std::size_t queue_capacity)
+    : conf_(std::move(conf)), log_queue_(queue_capacity) {
     LOG_INFO("EffectiveSink: dir={}, prefix={}, pub_key={}, interval={}, single_size={}, total_size={}",
             conf_.dir.string(), conf_.prefix, conf_.pub_key, conf_.interval.count(), conf_.single_size.count(),
             conf_.total_size.count());
     if (!std::filesystem::exists(conf_.dir)) {
         std::filesystem::create_directories(conf_.dir);
     }
-    task_runner_ = NEW_TASK_RUNNER(10086);
     formatter_ = std::make_unique<EffectiveFormatter>();
     auto ecdh_key = crypt::GenECDHKey();
     auto client_pri = std::get<0>(ecdh_key);
@@ -38,27 +39,109 @@ EffectiveSink::EffectiveSink(Conf conf) : conf_(std::move(conf)) {
         throw std::runtime_error("EffectiveSink::EffectiveSink: create mmap failed");
     }
 
-    if (!slave_cache_->Empty()) {
-        is_slave_free_.store(false);
-        PrepareToFile_();
-        WAIT_TASK_IDLE(task_runner_);
-    }
-
-    if (!master_cache_->Empty()) {
-        if (is_slave_free_.load()) {
-        is_slave_free_.store(false);
-        SwapCache_();
+    task_runner_ = NEW_TASK_RUNNER(10086);
+    try {
+        is_slave_free_.store(slave_cache_->Empty());
+        if (!is_slave_free_.load() || !master_cache_->Empty()) {
+            FlushCaches_();
         }
-        PrepareToFile_();
+
+        worker_pool_.Start();
+        worker_result_ = worker_pool_.SubmitTaskWithResult(&EffectiveSink::ProcessQueuedLogs_, this);
+        if (!worker_result_) {
+            throw std::runtime_error("EffectiveSink: could not start queue worker");
+        }
+
+        cleanup_task_id_ = POST_REPEATED_TASK(task_runner_, [this]() {
+            try {
+                ElimateFiles_();
+            } catch (const std::exception& error) {
+                LOG_ERROR("EffectiveSink: cleanup failed: {}", error.what());
+            }
+        }, conf_.interval, -1);
+    } catch (...) {
+        log_queue_.Close();
+        if (worker_result_) {
+            worker_result_->wait();
+        }
+        worker_pool_.Stop();
+        WAIT_TASK_IDLE(task_runner_);
+        EXECUTOR->RemoveTaskRunner(task_runner_);
+        throw;
+    }
+}
+
+EffectiveSink::~EffectiveSink() {
+    EXECUTOR->CancelRepeatedTask(cleanup_task_id_);
+    log_queue_.Close();
+    worker_result_->wait();
+    worker_pool_.Stop();
+
+    try {
+        Flush();
+    } catch (const std::exception& error) {
+        LOG_ERROR("EffectiveSink: shutdown flush failed: {}", error.what());
+    } catch (...) {
+        LOG_ERROR("EffectiveSink: shutdown flush failed");
     }
 
-    POST_REPEATED_TASK(task_runner_, [this]() { ElimateFiles_(); }, conf_.interval, -1);
+    WAIT_TASK_IDLE(task_runner_);
+    EXECUTOR->RemoveTaskRunner(task_runner_);
 }
 
 void EffectiveSink::Log(const LogMsg& msg) {
     static thread_local MemoryBuf buf;
     formatter_->Format(msg, &buf);
 
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    if (!log_queue_.Push(buf)) {
+        throw std::runtime_error("EffectiveSink: log queue is closed");
+    }
+    ++submitted_;
+}
+
+void EffectiveSink::SetFormatter(std::unique_ptr<Formatter> formatter) {}
+
+void EffectiveSink::Flush() {
+    TIMER_COUNT("Flush");
+    std::lock_guard<std::mutex> submission_lock(submission_mutex_);
+    std::exception_ptr worker_error;
+    {
+        std::unique_lock<std::mutex> completion_lock(completion_mutex_);
+        completion_cv_.wait(completion_lock, [this]() {
+            return completed_ == submitted_ || worker_error_;
+        });
+        worker_error = worker_error_;
+    }
+
+    FlushCaches_();
+    if (worker_error) {
+        std::rethrow_exception(worker_error);
+    }
+}
+
+void EffectiveSink::ProcessQueuedLogs_() {
+    try {
+        std::string record;
+        while (log_queue_.WaitPop(record)) {
+            ProcessLog_(record);
+            {
+                std::lock_guard<std::mutex> lock(completion_mutex_);
+                ++completed_;
+            }
+            completion_cv_.notify_one();
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(completion_mutex_);
+            worker_error_ = std::current_exception();
+        }
+        log_queue_.Close();
+        completion_cv_.notify_one();
+    }
+}
+
+void EffectiveSink::ProcessLog_(const std::string& buf) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -68,46 +151,46 @@ void EffectiveSink::Log(const LogMsg& msg) {
 
         compressed_buf_.resize(compress_->CompressedBound(buf.size()));
         std::size_t compressed_size = compress_->Compress(buf.data(), buf.size(), compressed_buf_.data(), compressed_buf_.size());
-        
+
         if (compressed_size == 0) {
-            LOG_ERROR("EffectiveSink::Log: compress failed");
-            return;
+            throw std::runtime_error("EffectiveSink: compress failed");
         }
 
         encryped_buf_.clear();
         encryped_buf_.reserve(compressed_size + 16);
         crypt_->Encrypt(compressed_buf_.data(), compressed_size, encryped_buf_);
-        
+
         if (encryped_buf_.empty()) {
-            LOG_ERROR("EffectiveSink::Log: encrypt failed");
-            return;
+            throw std::runtime_error("EffectiveSink: encrypt failed");
         }
 
         WriteToCache_(encryped_buf_.data(), encryped_buf_.size());
     }
 
-    if (NeedCacheToFile_()) {
-        if (is_slave_free_.load()) {
-            is_slave_free_.store(false);
-            SwapCache_();
-        }
+    if (NeedCacheToFile_() && is_slave_free_.load()) {
+        is_slave_free_.store(false);
+        SwapCache_();
         PrepareToFile_();
     }
 }
 
-void EffectiveSink::SetFormatter(std::unique_ptr<Formatter> formatter) {}
-
-void EffectiveSink::Flush() {
-    TIMER_COUNT("Flush");
+void EffectiveSink::FlushCaches_() {
     PrepareToFile_();
     WAIT_TASK_IDLE(task_runner_);
-
-    if (is_slave_free_.load()) {
-        is_slave_free_.store(false);
-        SwapCache_();
+    if (!is_slave_free_.load()) {
+        throw std::runtime_error("EffectiveSink: could not write the slave cache");
     }
+
+    if (master_cache_->Empty()) {
+        return;
+    }
+    is_slave_free_.store(false);
+    SwapCache_();
     PrepareToFile_();
     WAIT_TASK_IDLE(task_runner_);
+    if (!is_slave_free_.load()) {
+        throw std::runtime_error("EffectiveSink: could not write the remaining cache");
+    }
 }
 
 void EffectiveSink::SwapCache_() {
@@ -127,7 +210,13 @@ void EffectiveSink::WriteToCache_(const void* data, std::uint32_t size) {
 }
 
 void EffectiveSink::PrepareToFile_() {
-    POST_TASK(task_runner_, [this]() { CacheToFile_(); });
+    POST_TASK(task_runner_, [this]() {
+        try {
+            CacheToFile_();
+        } catch (const std::exception& error) {
+            LOG_ERROR("EffectiveSink: file task failed: {}", error.what());
+        }
+    });
 }
 
 void EffectiveSink::CacheToFile_() {
@@ -141,17 +230,35 @@ void EffectiveSink::CacheToFile_() {
         return;
     }
 
-    {
-        auto file_path = GetFilePath_();
-        detail::ChunkHeader chunk_header;
-        chunk_header.size = slave_cache_->Size();
-        memcpy(chunk_header.pub_key, client_pub_key_.data(), client_pub_key_.size());
-        std::ofstream ofs(file_path, std::ios::binary | std::ios::app);
-        ofs.write(reinterpret_cast<char*>(&chunk_header), sizeof(chunk_header));
-        ofs.write(reinterpret_cast<char*>(slave_cache_->Data()), chunk_header.size);
-        ofs.close();
+    auto file_path = GetFilePath_();
+
+    if (!log_stream_.is_open() || opened_log_path_ != file_path) {
+        if (log_stream_.is_open()) {
+            log_stream_.close();
+        }
+
+        log_stream_.open(file_path, std::ios::binary | std::ios::app);
+        if (!log_stream_) {
+            LOG_ERROR("EffectiveSink::CacheToFile_: open failed, path={}", file_path.string());
+            return;
+        }
+
+        opened_log_path_ = file_path;
     }
-    
+
+    detail::ChunkHeader chunk_header;
+    chunk_header.size = slave_cache_->Size();
+    memcpy(chunk_header.pub_key, client_pub_key_.data(), client_pub_key_.size());
+
+    log_stream_.write(reinterpret_cast<const char*>(&chunk_header), sizeof(chunk_header));
+    log_stream_.write(reinterpret_cast<const char*>(slave_cache_->Data()), chunk_header.size);
+    log_stream_.flush();
+
+    if (!log_stream_) {
+        LOG_ERROR("EffectiveSink::CacheToFile_: write failed, path={}", file_path.string());
+        return;
+    }
+
     slave_cache_->Clear();
     is_slave_free_.store(true);
 }
